@@ -7,11 +7,13 @@ import re
 
 import boto3
 from botocore.exceptions import ClientError
+from botocore.config import Config
 
 bucket = os.environ["AWS_BUCKET"]
 if bucket != "naihe-blogcdn":
     raise ValueError("Unexpected BlogCDN bucket")
-s3 = boto3.client("s3", endpoint_url="https://s3.bitiful.net", region_name="cn-east-1")
+s3 = boto3.client("s3", endpoint_url="https://s3.bitiful.net", region_name="cn-east-1",
+                  config=Config(connect_timeout=10, retries={"max_attempts": 3}, max_pool_connections=12))
 
 
 def upload(path):
@@ -30,16 +32,30 @@ def upload(path):
 
     def matches():
         obj = s3.head_object(Bucket=bucket, Key=key)
-        return (obj["ETag"].strip('"') == etag and obj.get("CacheControl") == cache
+        if obj["ETag"].strip('"') != etag:
+            return None
+        return (obj.get("CacheControl") == cache
                 and obj["ContentType"] == mime)
 
     try:
-        if matches():
+        state = matches()
+        if state:
             return 0
     except ClientError as exc:
         if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
             raise
-    s3.put_object(Bucket=bucket, Key=key, Body=content, ContentType=mime, CacheControl=cache)
+        state = None
+    params = dict(Bucket=bucket, Key=key, ContentType=mime, CacheControl=cache)
+    if state is False:
+        try:
+            s3.copy_object(**params, CopySource={"Bucket": bucket, "Key": key},
+                           MetadataDirective="REPLACE", CopySourceIfMatch=f'"{etag}"')
+            if matches():
+                return 1
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] not in (400, 405, 501):
+                raise
+    s3.put_object(**params, Body=content)
     if not matches():
         raise RuntimeError(f"Verification failed for {key}")
     return 1
@@ -48,9 +64,18 @@ def upload(path):
 assets = [Path(name) for name in ("avatar.webp", "background.webp", "index.html")]
 for folder in ("badge", "fonts", "img", "js", "pdf"):
     assets.extend(p for p in Path(folder).rglob("*") if p.is_file() and p.stat().st_size)
-with ThreadPoolExecutor(max_workers=6) as pool:
-    changed = sum(pool.map(upload, [p for p in assets if p.suffix not in {".css", ".html"}]))
-for page in assets:
-    if page.suffix in {".css", ".html"}:
-        changed += upload(page)
-print(f"Verified {len(assets)} assets, uploaded {changed}")
+
+
+def priority(path):
+    if path.suffix in {".css", ".html"}:
+        return 2
+    if path.parent.name in {"split", "thumb", "mobile"} or path.name.startswith("home-"):
+        return 0
+    return 1
+
+
+with ThreadPoolExecutor(max_workers=12) as pool:
+    for group in range(3):
+        batch = [path for path in assets if priority(path) == group]
+        changed = sum(pool.map(upload, batch))
+        print(f"Verified {len(batch)} assets, uploaded or updated {changed}", flush=True)
